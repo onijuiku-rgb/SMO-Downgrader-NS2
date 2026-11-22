@@ -1,0 +1,21 @@
+# Build output
+build/
+*.nro
+*.elf
+*.nacp
+*.npdm
+*.map
+*.o
+*.d
+
+# Nintendo's game files are NEVER committed. Supply your own:
+#   data/npdm130.bin  = your own SMO 1.3.0 main.npdm (see README)
+data/npdm130.bin
+
+# A built mod contains extracted game data; never commit it.
+/smo-downgrader-ns2/
+smo-downgrader-ns2/
+
+# Test logs
+log.txt
+spike-log.txt
