@@ -89,6 +89,24 @@ Result fs_open_rom_storage(const char *nca_path, FsStorage *out) {
     return rc;
 }
 
+// The same batch-read route for an NCA's Code (ExeFS) section: the system decrypts it, so no keys are needed when it
+// is allowed. Logs each attempt.
+Result fs_open_code_storage(const char *nca_path, FsStorage *out) {
+    Result rc = MAKERESULT(Module_Libnx, LibnxError_NotInitialized);
+    for (unsigned i = 0; i < sizeof g_attrs; i++) {
+        FsStorageForBatchRead batch;
+        rc = fsOpenDataStorageByPathForBatchRead(&batch, nca_path, (FsContentAttributes)g_attrs[i], (FsFileSystemType)SMO_SECTION_CODE);
+        log_msg("  code batch (app) attr=0x%x -> %s " RC_FMT "\n", g_attrs[i], R_SUCCEEDED(rc) ? "OK" : "fail", RC_ARGS(rc));
+        if (R_SUCCEEDED(rc)) { out->s = batch.s; return 0; }
+    }
+    for (unsigned i = 0; i < sizeof g_attrs; i++) {
+        rc = hen_path_batch(nca_path, SMO_SECTION_CODE, g_attrs[i], out);
+        log_msg("  code batch (HEN) attr=0x%x -> %s " RC_FMT "\n", g_attrs[i], R_SUCCEEDED(rc) ? "OK" : "fail", RC_ARGS(rc));
+        if (R_SUCCEEDED(rc)) return 0;
+    }
+    return rc;
+}
+
 Result fs_open_code_fs(const char *nca_path, FsFileSystem *out) {
     // id = 0: open the content AT THIS PATH directly (no program-id patch resolution).
     Result rc = fsOpenFileSystem(out, (FsFileSystemType)SMO_SECTION_CODE, nca_path);

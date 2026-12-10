@@ -132,7 +132,8 @@ static void draw_ui() {
         ImGui::TextDisabled("%s", s_status);
         break;
     case ST_READY: {
-        ImGui::TextWrapped("Super Mario Odyssey cartridge detected and keys loaded.");
+        ImGui::TextWrapped(s_keys.have ? "Super Mario Odyssey cartridge detected (prod.keys found, kept as a fallback)."
+                                       : "Super Mario Odyssey cartridge detected.");
         ImGui::Dummy(ImVec2(0, 20));
         float bw = 460, bh = 90;
         ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (ImGui::GetContentRegionAvail().x - bw) * 0.5f);
@@ -214,9 +215,12 @@ int main(int, char **) {
     ImGui_ImplOpenGL3_Init("#version 300 es");
 
     char err[256] = {0};
+    // prod.keys is only a fallback: the code is first read through the system, without keys
     if (!keys_load(&s_keys, "sdmc:/switch/prod.keys", err, sizeof err)) {
-        s_state = ST_NOKEYS; log_msg("Keys: %s\n", err);
-    } else if (!content_resolve(&s_content, err, sizeof err)) {
+        s_keys.have = false;
+        log_msg("Keys: %s (not needed unless the keyless read fails)\n", err);
+    }
+    if (!content_resolve(&s_content, err, sizeof err)) {
         s_state = ST_NOCART; snprintf(s_status, sizeof s_status, "%s", err); log_msg("Cart: %s\n", err);
     } else {
         s_state = ST_READY; fs_hen_open();

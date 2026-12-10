@@ -92,17 +92,54 @@ static u8 *build_pfs0(const ExeFile *files, int n, u64 *out_len) {
     return p;
 }
 
-static Result build_exefs(const SmoKeys *keys, const SmoContent *c) {
+static const char *const kExeNames[] = {"main", "main.npdm", "rtld", "sdk", "subsdk0"};
+enum { N_EXE = sizeof kExeNames / sizeof kExeNames[0] };
+
+// Without keys: the base NCA's Code section through the system (batch read), parsed as the PFS0 it is.
+static Result read_exefs_keyless(const SmoContent *c, void *data[N_EXE], s64 size[N_EXE]) {
+    FsStorage st;
+    Result rc = fs_open_code_storage(c->base_path, &st);
+    if (R_FAILED(rc)) return rc;
+    for (int i = 0; i < N_EXE && R_SUCCEEDED(rc); i++) {
+        s64 off = 0;
+        rc = fs_pfs0_find(&st, kExeNames[i], &off, &size[i]);
+        if (R_SUCCEEDED(rc) && !(data[i] = malloc(size[i] ? (size_t)size[i] : 1)))
+            rc = MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
+        if (R_SUCCEEDED(rc)) rc = fsStorageRead(&st, off, data[i], (u64)size[i]);
+    }
+    fsStorageClose(&st);
+    return rc;
+}
+
+// With the user's prod.keys: the raw NCA, decrypted in the app.
+static Result read_exefs_keyed(const SmoKeys *keys, const SmoContent *c, void *data[N_EXE], s64 size[N_EXE]) {
     NcaExefs x;
     Result rc = nca_exefs_open(keys, c->storage, &c->base_content, &x);
     if (R_FAILED(rc)) { log_msg("  exefs: open base NCA " RC_FMT "\n", RC_ARGS(rc)); return rc; }
+    for (int i = 0; i < N_EXE && R_SUCCEEDED(rc); i++) rc = nca_exefs_read(&x, kExeNames[i], &data[i], &size[i]);
+    nca_exefs_close(&x);
+    return rc;
+}
 
-    static const char *const names[] = {"main", "main.npdm", "rtld", "sdk", "subsdk0"};
-    enum { N = sizeof names / sizeof names[0] };
+static Result build_exefs(const SmoKeys *keys, const SmoContent *c) {
+    static const char *const *const names = kExeNames;
+    enum { N = N_EXE };
     void *data[N] = {0};
     s64 size[N] = {0};
-    for (int i = 0; i < N && R_SUCCEEDED(rc); i++) rc = nca_exefs_read(&x, names[i], &data[i], &size[i]);
-    nca_exefs_close(&x);
+    log_msg("  trying to read the code without keys...\n");
+    Result rc = read_exefs_keyless(c, data, size);
+    if (R_SUCCEEDED(rc)) {
+        log_msg("  OK: code read without keys (prod.keys not needed)\n");
+    } else {
+        for (int i = 0; i < N; i++) { free(data[i]); data[i] = NULL; }
+        if (!keys->have) {
+            log_msg("  the system did not give the code (" RC_FMT "), and there is no prod.keys:\n"
+                    "  put your console's prod.keys at sdmc:/switch/prod.keys and try again\n", RC_ARGS(rc));
+            return rc;
+        }
+        log_msg("  not without keys (" RC_FMT "): decrypting with prod.keys\n", RC_ARGS(rc));
+        rc = read_exefs_keyed(keys, c, data, size);
+    }
     if (R_FAILED(rc)) { log_msg("  exefs: read file " RC_FMT "\n", RC_ARGS(rc)); goto done; }
 
     // Only 1.0.0's main runs the downgrade: refuse anything else.
@@ -185,6 +222,29 @@ static void reader_main(void *arg) {
     }
 }
 
+// True when romfs.bin is already the cart's RomFS: the same size, and its first and last MiB match. Saves the long copy
+// when the app is run again.
+static bool romfs_already_there(FsStorage *st, s64 total) {
+    FsFile f;
+    if (R_FAILED(fsFsOpenFile(sd(), KAIHEN_DIR "/romfs.bin", FsOpenMode_Read, &f))) return false;
+    s64 size = 0;
+    bool same = R_SUCCEEDED(fsFileGetSize(&f, &size)) && size == total;
+    const u64 span = total < 0x100000 ? (u64)total : 0x100000;
+    u8 *a = same ? malloc(span) : NULL, *b = same ? malloc(span) : NULL;
+    if (same && (!a || !b)) same = false;
+    const s64 offs[2] = {0, total - (s64)span};
+    for (int i = 0; same && i < 2; i++) {
+        u64 got = 0;
+        same = R_SUCCEEDED(fsStorageRead(st, offs[i], a, span)) &&
+               R_SUCCEEDED(fsFileRead(&f, offs[i], b, span, FsReadOption_None, &got)) && got == span &&
+               memcmp(a, b, span) == 0;
+    }
+    free(a);
+    free(b);
+    fsFileClose(&f);
+    return same;
+}
+
 static Result build_romfs(const SmoContent *c) {
     FsStorage st;
     Result rc = fs_open_rom_storage(c->base_path, &st);
@@ -195,6 +255,12 @@ static Result build_romfs(const SmoContent *c) {
         log_msg("  romfs: size " RC_FMT "\n", RC_ARGS(rc));
         fsStorageClose(&st);
         return R_FAILED(rc) ? rc : MAKERESULT(Module_Libnx, LibnxError_BadInput);
+    }
+
+    if (romfs_already_there(&st, total)) {
+        log_msg("  romfs.bin is already there and matches the cart: kept (delete it to copy it again)\n");
+        fsStorageClose(&st);
+        return 0;
     }
 
     s64 free_space = 0;
