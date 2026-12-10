@@ -146,6 +146,22 @@ static void draw_ui() {
     case ST_BUILDING:
         ImGui::TextColored(col(255, 203, 71), "Installing 1.0.0... do not close (a few minutes).");
         ImGui::Dummy(ImVec2(0, 6));
+        {
+            s64 done = 0, total = 0;
+            double mbps = 0;
+            if (build_progress(&done, &total, &mbps)) {  // romfs.bin: a live bar, every frame
+                const float frac = (float)((double)done / (double)total);
+                char text[128];
+                const double left = mbps > 0 ? (total - done) / 1e6 / mbps : 0;
+                snprintf(text, sizeof text, "%.1f%%   %.2f / %.2f GB   %.0f MB/s   %d:%02d left", 100.0 * frac,
+                         done / 1e9, total / 1e9, mbps, (int)left / 60, (int)left % 60);
+                ImGui::PushStyleColor(ImGuiCol_PlotHistogram, col(255, 203, 71));
+                ImGui::PushStyleColor(ImGuiCol_FrameBg, col(28, 34, 58));
+                ImGui::ProgressBar(frac, ImVec2(-1, 56), text);
+                ImGui::PopStyleColor(2);
+                ImGui::Dummy(ImVec2(0, 6));
+            }
+        }
         log_panel(ImGui::GetContentRegionAvail().y - 10);
         break;
     case ST_DONE:

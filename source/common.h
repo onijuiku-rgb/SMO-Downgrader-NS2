@@ -104,6 +104,8 @@ void nca_exefs_close(NcaExefs *x);
 
 // modbuild.c: install 1.0.0 for kaiHEN (exefs.nsp + romfs.bin + romfs.replace in sdmc:/kaihen/contents/<id>/).
 Result mod_build(const SmoKeys *keys, const SmoContent *c);
+// While romfs.bin is being copied: bytes done, total, and the average speed. False when no copy is running.
+bool build_progress(s64 *done, s64 *total, double *mb_per_s);
 
 // nso.c: read an NSO's build id (bytes at 0x40). buf must hold >= 0x50 header bytes.
 bool nso_build_id(const void *header, size_t header_len, u8 out_id[0x10]);

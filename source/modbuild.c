@@ -14,7 +14,7 @@
 #include <string.h>
 
 #define KAIHEN_DIR "/kaihen/contents/0100000000010000"
-#define ROMFS_CHUNK 0x400000                 // 4 MiB per read/write
+#define ROMFS_CHUNK 0x1000000                // 16 MiB per read/write (RING of them in flight)
 #define ROMFS_SPARE (64ull * 1024 * 1024)    // free space kept beyond romfs.bin
 
 static void wr32(u8 *p, u32 v) { p[0] = v; p[1] = v >> 8; p[2] = v >> 16; p[3] = v >> 24; }
@@ -133,7 +133,58 @@ done:
 }
 
 // The cart's 1.0.0 RomFS as one file: the base program's RomFS storage, which the system already decrypts and
-// checks, is exactly the RomFS image kaiHEN reads from romfs.bin.
+// checks, is exactly the RomFS image kaiHEN reads from romfs.bin. A reader thread fills a ring of buffers from the cart
+// while this thread writes them to the SD card, so the two run at once instead of taking turns.
+#define RING 4
+
+typedef struct {
+    FsStorage *st;
+    s64 total;
+    u8 *buf[RING];
+    u64 len[RING];
+    Semaphore free_slots, full_slots;
+    Result rc;            // the first read error (0 = none)
+    volatile bool stop;   // set by the writer when it gives up
+    u64 wait_ticks;       // time the reader waited for a free buffer (the SD card was the slower side)
+} CopyRing;
+
+static volatile s64 g_copy_done, g_copy_total;
+static volatile u64 g_copy_start;
+
+bool build_progress(s64 *done, s64 *total, double *mb_per_s) {
+    const s64 t = g_copy_total;
+    if (t <= 0) return false;
+    const s64 d = g_copy_done;
+    const double secs = g_copy_start ? armTicksToNs(armGetSystemTick() - g_copy_start) / 1e9 : 0.0;
+    *done = d;
+    *total = t;
+    *mb_per_s = secs > 0.5 ? d / 1e6 / secs : 0.0;
+    return true;
+}
+
+static void reader_main(void *arg) {
+    CopyRing *r = arg;
+    s64 off = 0;
+    for (int slot = 0; off < r->total && !r->stop; slot = (slot + 1) % RING) {
+        const u64 t0 = armGetSystemTick();
+        semaphoreWait(&r->free_slots);
+        r->wait_ticks += armGetSystemTick() - t0;
+        if (r->stop) break;
+        const u64 n = (u64)(r->total - off) < ROMFS_CHUNK ? (u64)(r->total - off) : ROMFS_CHUNK;
+        Result rc = fsStorageRead(r->st, off, r->buf[slot], n);
+        if (R_FAILED(rc)) {
+            r->rc = rc;
+            log_msg("  romfs: read at %lld " RC_FMT "\n", (long long)off, RC_ARGS(rc));
+            r->len[slot] = 0;
+            semaphoreSignal(&r->full_slots);  // the writer sees len 0 and stops
+            return;
+        }
+        r->len[slot] = n;
+        off += (s64)n;
+        semaphoreSignal(&r->full_slots);
+    }
+}
+
 static Result build_romfs(const SmoContent *c) {
     FsStorage st;
     Result rc = fs_open_rom_storage(c->base_path, &st);
@@ -157,6 +208,7 @@ static Result build_romfs(const SmoContent *c) {
 
     const char *tmp = KAIHEN_DIR "/romfs.bin.tmp";
     fsFsDeleteFile(sd(), tmp);
+    // Grown as it is written (append). Creating it at its full size first was slower on an exFAT SanDisk Ultra.
     FsFile f;
     rc = fsFsCreateFile(sd(), tmp, 0, 0);
     if (R_SUCCEEDED(rc)) rc = fsFsOpenFile(sd(), tmp, FsOpenMode_Write | FsOpenMode_Append, &f);
@@ -165,32 +217,60 @@ static Result build_romfs(const SmoContent *c) {
         fsStorageClose(&st);
         return rc;
     }
-    u8 *buf = malloc(ROMFS_CHUNK);
-    if (!buf) rc = MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
-    const u64 start = armGetSystemTick();
-    s64 next_report = 256ll * 1024 * 1024;
-    for (s64 off = 0; R_SUCCEEDED(rc) && off < total;) {
-        const u64 n = (u64)(total - off) < ROMFS_CHUNK ? (u64)(total - off) : ROMFS_CHUNK;
-        rc = fsStorageRead(&st, off, buf, n);
-        if (R_FAILED(rc)) { log_msg("  romfs: read at %lld " RC_FMT "\n", (long long)off, RC_ARGS(rc)); break; }
-        rc = fsFileWrite(&f, off, buf, n, FsWriteOption_None);
+
+    static CopyRing r;
+    memset(&r, 0, sizeof r);
+    r.st = &st;
+    r.total = total;
+    for (int i = 0; i < RING && R_SUCCEEDED(rc); i++)
+        if (!(r.buf[i] = malloc(ROMFS_CHUNK))) rc = MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
+    semaphoreInit(&r.free_slots, RING);
+    semaphoreInit(&r.full_slots, 0);
+    Thread reader;
+    bool reader_live = false;
+    if (R_SUCCEEDED(rc)) rc = threadCreate(&reader, reader_main, &r, NULL, 0x10000, 0x2C, -2);
+    if (R_SUCCEEDED(rc)) rc = threadStart(&reader);
+    if (R_SUCCEEDED(rc)) reader_live = true;
+
+    g_copy_total = total;
+    g_copy_done = 0;
+    g_copy_start = armGetSystemTick();
+    u64 write_wait = 0;  // time this thread waited for a filled buffer (the cart was the slower side)
+    s64 next_report = total / 10;
+    s64 off = 0;
+    for (int slot = 0; R_SUCCEEDED(rc) && off < total; slot = (slot + 1) % RING) {
+        const u64 t0 = armGetSystemTick();
+        semaphoreWait(&r.full_slots);
+        write_wait += armGetSystemTick() - t0;
+        if (!r.len[slot]) { rc = r.rc ? r.rc : MAKERESULT(Module_Libnx, LibnxError_IoError); break; }
+        rc = fsFileWrite(&f, off, r.buf[slot], r.len[slot], FsWriteOption_None);
         if (R_FAILED(rc)) {
             log_msg("  romfs: write at %lld " RC_FMT "%s\n", (long long)off, RC_ARGS(rc),
                     off >= 0xFFFFFFFFll - ROMFS_CHUNK ? " (a FAT32 SD card cannot hold a 4 GB+ file: use exFAT)" : "");
             break;
         }
-        off += (s64)n;
-        if (off >= next_report || off == total) {
-            const double secs = armTicksToNs(armGetSystemTick() - start) / 1e9;
-            log_msg("  romfs: %5.1f%%  (%.2f / %.2f GB, %.0f MB/s)\n", 100.0 * off / total, off / 1e9, total / 1e9,
-                    secs > 0 ? off / 1e6 / secs : 0.0);
-            next_report += 256ll * 1024 * 1024;
+        off += (s64)r.len[slot];
+        g_copy_done = off;
+        semaphoreSignal(&r.free_slots);
+        if (off >= next_report || off == total) {  // the UI's bar is live; the log only notes every 10%
+            double mbps = 0;
+            s64 d, t;
+            build_progress(&d, &t, &mbps);
+            log_msg("  romfs: %3.0f%%  (%.2f / %.2f GB, %.0f MB/s)\n", 100.0 * off / total, off / 1e9, total / 1e9, mbps);
+            next_report += total / 10;
         }
     }
-    free(buf);
+    r.stop = true;
+    semaphoreSignal(&r.free_slots);  // wake the reader if it waits for a slot
+    if (reader_live) { threadWaitForExit(&reader); threadClose(&reader); }
+    for (int i = 0; i < RING; i++) free(r.buf[i]);
     if (R_SUCCEEDED(rc)) rc = fsFileFlush(&f);
     fsFileClose(&f);
     fsStorageClose(&st);
+    const double secs = armTicksToNs(armGetSystemTick() - g_copy_start) / 1e9;
+    log_msg("  romfs: %.0f s; waited on the cart %.0f s, on the SD card %.0f s\n", secs, armTicksToNs(write_wait) / 1e9,
+            armTicksToNs(r.wait_ticks) / 1e9);
+    g_copy_total = 0;
     if (R_FAILED(rc)) { fsFsDeleteFile(sd(), tmp); return rc; }
     rc = sd_commit(KAIHEN_DIR "/romfs.bin");
     log_msg(R_SUCCEEDED(rc) ? "  romfs.bin written\n" : "  romfs.bin rename failed\n");
