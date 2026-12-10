@@ -102,7 +102,7 @@ Result nca_exefs_open(const SmoKeys *k, NcmStorageId storage, const NcmContentId
 Result nca_exefs_read(NcaExefs *x, const char *name, void **data, s64 *size);
 void nca_exefs_close(NcaExefs *x);
 
-// modbuild.c: assemble the downgrade mod on the SD (exefs.nsp + 239 romfs + mod.meta).
+// modbuild.c: install 1.0.0 for kaiHEN (exefs.nsp + romfs.bin + romfs.replace in sdmc:/kaihen/contents/<id>/).
 Result mod_build(const SmoKeys *keys, const SmoContent *c);
 
 // nso.c: read an NSO's build id (bytes at 0x40). buf must hold >= 0x50 header bytes.

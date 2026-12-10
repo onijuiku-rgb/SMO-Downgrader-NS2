@@ -118,7 +118,7 @@ static void draw_ui() {
     centered("SMO-DOWNGRADER  NS2");
     if (s_title_font) ImGui::PopFont();
     ImGui::PopStyleColor();
-    ImGui::TextDisabled("Builds the Super Mario Odyssey 1.0.0 downgrade from your own cartridge.");
+    ImGui::TextDisabled("Installs Super Mario Odyssey 1.0.0 for kaiHEN from your own cartridge.");
     ImGui::Separator();
     ImGui::Dummy(ImVec2(0, 8));
 
@@ -136,23 +136,25 @@ static void draw_ui() {
         ImGui::Dummy(ImVec2(0, 20));
         float bw = 460, bh = 90;
         ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (ImGui::GetContentRegionAvail().x - bw) * 0.5f);
-        if (ImGui::Button("Create Downgrade", ImVec2(bw, bh))) start_build();
+        if (ImGui::Button("Install 1.0.0", ImVec2(bw, bh))) start_build();
         ImGui::SetItemDefaultFocus();
         ImGui::Dummy(ImVec2(0, 8));
-        ImGui::TextDisabled("Output: sdmc:/SMO-Downgrader/smo-downgrader-ns2");
+        ImGui::TextDisabled("Writes exefs.nsp, romfs.bin (about 5.5 GB) and romfs.replace to");
+        ImGui::TextDisabled("   sdmc:/kaihen/contents/0100000000010000/   (needs an exFAT SD card)");
         break;
     }
     case ST_BUILDING:
-        ImGui::TextColored(col(255, 203, 71), "Building the downgrade... do not close.");
+        ImGui::TextColored(col(255, 203, 71), "Installing 1.0.0... do not close (a few minutes).");
         ImGui::Dummy(ImVec2(0, 6));
         log_panel(ImGui::GetContentRegionAvail().y - 10);
         break;
     case ST_DONE:
         if (s_thread_live) { threadWaitForExit(&s_thread); threadClose(&s_thread); s_thread_live = false; }
         ImGui::TextColored(col(120, 230, 140), "Done!");
-        ImGui::TextWrapped("Copy this folder into Moader's library, then enable it:");
-        ImGui::TextColored(col(255, 203, 71), "   sdmc:/SMO-Downgrader/smo-downgrader-ns2");
-        ImGui::TextWrapped("   into  /moader/library/0100000000010000/");
+        ImGui::TextWrapped("SMO 1.0.0 is installed for kaiHEN:");
+        ImGui::TextColored(col(255, 203, 71), "   sdmc:/kaihen/contents/0100000000010000/");
+        ImGui::TextWrapped("Start Super Mario Odyssey with the cartridge in: it boots 1.0.0. It needs kaiHEN's "
+                           "compat-ips build and its memory patch (they come with the randomizer).");
         ImGui::Dummy(ImVec2(0, 8));
         log_panel(ImGui::GetContentRegionAvail().y - 10);
         break;

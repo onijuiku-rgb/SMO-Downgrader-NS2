@@ -20,7 +20,7 @@ DATA		:=	data
 INCLUDES	:=	include lib/imgui lib/imgui/backends
 APP_TITLE	:=	SMO-Downgrader NS2
 APP_AUTHOR	:=	Onijuiku_
-APP_VERSION	:=	1.0.0
+APP_VERSION	:=	2.0.0
 
 #---------------------------------------------------------------------------------
 ARCH	:=	$(SWITCH2_CPU) -mtp=soft -fPIE
@@ -48,7 +48,8 @@ export DEPSDIR	:=	$(CURDIR)/$(BUILD)
 CFILES		:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.c)))
 CPPFILES	:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.cpp)))
 SFILES		:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.s)))
-BINFILES	:=	$(foreach dir,$(DATA),$(notdir $(wildcard $(dir)/*.*)))
+# Only the font: no game file is ever built into the app (1.0.0's files come from the cart at run time).
+BINFILES	:=	mariofont.bin
 
 ifeq ($(strip $(CPPFILES)),)
 	export LD	:=	$(CC)

@@ -1,67 +1,95 @@
 // SPDX-License-Identifier: MIT
-// Assemble the downgrade mod on the SD card from the user's own cart:
-//   sdmc:/SMO-Downgrader/smo-downgrader-ns2/
-//     exefs.nsp  = memory-patched 1.0.0 main + 1.0.0 rtld/sdk/subsdk0 + bundled 1.3.0 main.npdm
-//     romfs/     = the 1.0.0 versions of the 239 files 1.3.0 changed (from the base NCA RomFS)
-//     mod.meta   = "SMO-Downgrader NS2"
+// Install SMO 1.0.0 for kaiHEN from the user's own cart, straight into the game's kaiHEN folder:
+//   sdmc:/kaihen/contents/0100000000010000/
+//     exefs.nsp      1.0.0's code, as on the cart: main, main.npdm, rtld, sdk, subsdk0 (it replaces the installed
+//                    version's ExeFS whole; kaiHEN keeps the game's own signed main.npdm for the process whatever the
+//                    package holds, so 1.0.0's own goes in it)
+//     romfs.bin      1.0.0's whole RomFS (about 5.5 GB), copied as it is from the cart's base program
+//     romfs.replace  empty: romfs.bin is the WHOLE RomFS, not a layer over the installed version's
+// Mods' loose exefs/ and romfs/ folders there still apply on top. 1.0.0's stock memory needs kaiHEN with
+// compat-module IPS support and the nnCompatThin memory IPS (kaiHEN's compat-ips build), as the randomizer ships.
 #include "common.h"
-#include "changed_files.h"
-#include "npdm130_bin.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 
-#define OUT_DIR "sdmc:/SMO-Downgrader/smo-downgrader-ns2"
-#define ROMFS_DEV "smobase"
-
-// nso_patch.c
-Result nso_build_patched_main(const u8 *in, size_t in_len, u8 **out, size_t *out_len);
+#define KAIHEN_DIR "/kaihen/contents/0100000000010000"
+#define ROMFS_CHUNK 0x400000                 // 4 MiB per read/write
+#define ROMFS_SPARE (64ull * 1024 * 1024)    // free space kept beyond romfs.bin
 
 static void wr32(u8 *p, u32 v) { p[0] = v; p[1] = v >> 8; p[2] = v >> 16; p[3] = v >> 24; }
 static void wr64(u8 *p, u64 v) { for (int i = 0; i < 8; i++) p[i] = (u8)(v >> (8 * i)); }
 
-// Create every parent directory of a "sdmc:/.../a/b/c" path (not the leaf).
-static void mkdirs(const char *path) {
-    char buf[FS_MAX_PATH];
-    snprintf(buf, sizeof buf, "%s", path);
-    char *p = strchr(buf, ':'); // skip "sdmc:"
-    p = p ? p + 1 : buf;
-    if (*p == '/') p++;
-    for (; *p; p++)
-        if (*p == '/') { *p = 0; mkdir(buf, 0777); *p = '/'; }
-}
-
 typedef struct { const char *name; const u8 *data; u64 size; } ExeFile;
 
-static Result write_exefs_nsp(const char *path, const ExeFile *files, int n) {
+static FsFileSystem *sd(void) { return fsdevGetDeviceFileSystem("sdmc"); }
+
+// Every directory of an absolute SD path ("/a/b/c"), itself included. Existing ones are fine.
+static void sd_mkdirs(const char *path) {
+    char buf[FS_MAX_PATH];
+    snprintf(buf, sizeof buf, "%s", path);
+    for (char *p = buf + 1;; p++) {
+        if (*p == '/' || *p == 0) {
+            const char c = *p;
+            *p = 0;
+            fsFsCreateDirectory(sd(), buf);
+            *p = c;
+            if (!c) break;
+        }
+    }
+}
+
+// Writes `len` bytes as a new file at `path` (replacing it).
+static Result sd_write_new(const char *path, const void *data, u64 len) {
+    fsFsDeleteFile(sd(), path);
+    Result rc = fsFsCreateFile(sd(), path, (s64)len, 0);
+    if (R_FAILED(rc)) return rc;
+    if (!len) return 0;
+    FsFile f;
+    rc = fsFsOpenFile(sd(), path, FsOpenMode_Write, &f);
+    if (R_FAILED(rc)) return rc;
+    rc = fsFileWrite(&f, 0, data, len, FsWriteOption_Flush);
+    fsFileClose(&f);
+    return rc;
+}
+
+// Moves a finished `<path>.tmp` over `path`.
+static Result sd_commit(const char *path) {
+    char tmp[FS_MAX_PATH];
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    fsFsDeleteFile(sd(), path);
+    return fsFsRenameFile(sd(), tmp, path);
+}
+
+// A PFS0 (the ExeFS package format) in memory.
+static u8 *build_pfs0(const ExeFile *files, int n, u64 *out_len) {
     u32 header_len = 0x10 + (u32)n * 0x18;
     u32 strtab = 0;
     for (int i = 0; i < n; i++) strtab += (u32)strlen(files[i].name) + 1;
     u32 data_start = (header_len + strtab + 0x1F) & ~0x1Fu; // 0x20-aligned
-    u32 strtab_field = data_start - header_len;
-
-    FILE *f = fopen(path, "wb");
-    if (!f) return MAKERESULT(Module_Libnx, LibnxError_IoError);
-    u8 *head = calloc(1, data_start);
-    if (!head) { fclose(f); return MAKERESULT(Module_Libnx, LibnxError_OutOfMemory); }
-    memcpy(head, "PFS0", 4);
-    wr32(head + 4, (u32)n);
-    wr32(head + 8, strtab_field);
-    u64 off = 0; u32 noff = 0;
-    char *strs = (char *)head + header_len;
+    u64 total = data_start;
+    for (int i = 0; i < n; i++) total += files[i].size;
+    u8 *p = calloc(1, total);
+    if (!p) return NULL;
+    memcpy(p, "PFS0", 4);
+    wr32(p + 4, (u32)n);
+    wr32(p + 8, data_start - header_len);
+    u64 off = 0;
+    u32 noff = 0;
+    char *strs = (char *)p + header_len;
     for (int i = 0; i < n; i++) {
-        u8 *e = head + 0x10 + i * 0x18;
-        wr64(e, off); wr64(e + 8, files[i].size); wr32(e + 16, noff);
+        u8 *e = p + 0x10 + i * 0x18;
+        wr64(e, off);
+        wr64(e + 8, files[i].size);
+        wr32(e + 16, noff);
         u32 l = (u32)strlen(files[i].name) + 1;
         memcpy(strs + noff, files[i].name, l);
-        noff += l; off += files[i].size;
+        memcpy(p + data_start + off, files[i].data, files[i].size);
+        noff += l;
+        off += files[i].size;
     }
-    bool ok = fwrite(head, 1, data_start, f) == data_start;
-    free(head);
-    for (int i = 0; i < n && ok; i++) ok = fwrite(files[i].data, 1, files[i].size, f) == files[i].size;
-    fclose(f);
-    return ok ? 0 : MAKERESULT(Module_Libnx, LibnxError_IoError);
+    *out_len = total;
+    return p;
 }
 
 static Result build_exefs(const SmoKeys *keys, const SmoContent *c) {
@@ -69,77 +97,122 @@ static Result build_exefs(const SmoKeys *keys, const SmoContent *c) {
     Result rc = nca_exefs_open(keys, c->storage, &c->base_content, &x);
     if (R_FAILED(rc)) { log_msg("  exefs: open base NCA " RC_FMT "\n", RC_ARGS(rc)); return rc; }
 
-    void *raw_main = NULL, *rtld = NULL, *sdk = NULL, *subsdk0 = NULL, *patched = NULL;
-    s64 ms = 0, rs = 0, ss = 0, us = 0;
-    size_t pl = 0;
-    rc = nca_exefs_read(&x, "main", &raw_main, &ms);
-    if (R_SUCCEEDED(rc)) rc = nca_exefs_read(&x, "rtld", &rtld, &rs);
-    if (R_SUCCEEDED(rc)) rc = nca_exefs_read(&x, "sdk", &sdk, &ss);
-    if (R_SUCCEEDED(rc)) rc = nca_exefs_read(&x, "subsdk0", &subsdk0, &us);
+    static const char *const names[] = {"main", "main.npdm", "rtld", "sdk", "subsdk0"};
+    enum { N = sizeof names / sizeof names[0] };
+    void *data[N] = {0};
+    s64 size[N] = {0};
+    for (int i = 0; i < N && R_SUCCEEDED(rc); i++) rc = nca_exefs_read(&x, names[i], &data[i], &size[i]);
     nca_exefs_close(&x);
     if (R_FAILED(rc)) { log_msg("  exefs: read file " RC_FMT "\n", RC_ARGS(rc)); goto done; }
 
-    log_msg("  patching main (memory patch)...\n");
-    rc = nso_build_patched_main(raw_main, (size_t)ms, (u8 **)&patched, &pl);
-    if (R_FAILED(rc)) { log_msg("  exefs: patch main " RC_FMT "\n", RC_ARGS(rc)); goto done; }
+    // Only 1.0.0's main runs the downgrade: refuse anything else.
+    u8 id[0x10];
+    char hex[33];
+    if (!nso_build_id(data[0], (size_t)size[0], id) || memcmp(id, kBuildId100, sizeof id) != 0) {
+        hex16(id, hex);
+        log_msg("  exefs: the cart's base main is not SMO 1.0.0 (build id %s)\n", hex);
+        rc = MAKERESULT(Module_Libnx, LibnxError_BadInput);
+        goto done;
+    }
+    log_msg("  main is SMO 1.0.0 (3CA12DFA...)\n");
 
-    ExeFile files[] = {
-        {"main", patched, pl},
-        {"main.npdm", npdm130_bin, npdm130_bin_size},
-        {"rtld", rtld, (u64)rs},
-        {"sdk", sdk, (u64)ss},
-        {"subsdk0", subsdk0, (u64)us},
-    };
-    rc = write_exefs_nsp(OUT_DIR "/exefs.nsp", files, 5);
-    log_msg(R_SUCCEEDED(rc) ? "  exefs.nsp written (%zu-byte main)\n" : "  exefs.nsp write failed\n", pl);
+    ExeFile files[N];
+    for (int i = 0; i < N; i++) files[i] = (ExeFile){names[i], data[i], (u64)size[i]};
+    u64 len = 0;
+    u8 *nsp = build_pfs0(files, N, &len);
+    if (!nsp) { rc = MAKERESULT(Module_Libnx, LibnxError_OutOfMemory); goto done; }
+    rc = sd_write_new(KAIHEN_DIR "/exefs.nsp.tmp", nsp, len);
+    free(nsp);
+    if (R_SUCCEEDED(rc)) rc = sd_commit(KAIHEN_DIR "/exefs.nsp");
+    log_msg(R_SUCCEEDED(rc) ? "  exefs.nsp written (%llu bytes)\n" : "  exefs.nsp write failed\n",
+            (unsigned long long)len);
+    if (R_FAILED(rc)) log_msg("  " RC_FMT "\n", RC_ARGS(rc));
 done:
-    free(raw_main); free(rtld); free(sdk); free(subsdk0); free(patched);
+    for (int i = 0; i < N; i++) free(data[i]);
     return rc;
 }
 
-static Result copy_romfs(const SmoContent *c) {
+// The cart's 1.0.0 RomFS as one file: the base program's RomFS storage, which the system already decrypts and
+// checks, is exactly the RomFS image kaiHEN reads from romfs.bin.
+static Result build_romfs(const SmoContent *c) {
     FsStorage st;
     Result rc = fs_open_rom_storage(c->base_path, &st);
     if (R_FAILED(rc)) { log_msg("  romfs: open base " RC_FMT "\n", RC_ARGS(rc)); return rc; }
-    rc = romfsMountFromStorage(st, 0, ROMFS_DEV);
-    if (R_FAILED(rc)) { log_msg("  romfs: mount " RC_FMT "\n", RC_ARGS(rc)); return rc; }
-
-    static u8 chunk[0x100000];
-    int done = 0, failed = 0;
-    for (int i = 0; i < SMO_CHANGED_FILE_COUNT; i++) {
-        char src[FS_MAX_PATH], dst[FS_MAX_PATH];
-        snprintf(src, sizeof src, "%s:/%s", ROMFS_DEV, kSmoChangedFiles[i]);
-        snprintf(dst, sizeof dst, "%s/romfs/%s", OUT_DIR, kSmoChangedFiles[i]);
-        mkdirs(dst);
-        FILE *in = fopen(src, "rb"), *out = in ? fopen(dst, "wb") : NULL;
-        bool ok = in && out;
-        size_t r;
-        while (ok && (r = fread(chunk, 1, sizeof chunk, in)) > 0) ok = fwrite(chunk, 1, r, out) == r;
-        if (in) fclose(in);
-        if (out) fclose(out);
-        if (ok) done++; else { failed++; if (failed <= 3) log_msg("  romfs: failed %s\n", kSmoChangedFiles[i]); }
-        if ((i & 31) == 31) { log_msg("  romfs: %d/%d\n", i + 1, SMO_CHANGED_FILE_COUNT); }
+    s64 total = 0;
+    rc = fsStorageGetSize(&st, &total);
+    if (R_FAILED(rc) || total <= 0) {
+        log_msg("  romfs: size " RC_FMT "\n", RC_ARGS(rc));
+        fsStorageClose(&st);
+        return R_FAILED(rc) ? rc : MAKERESULT(Module_Libnx, LibnxError_BadInput);
     }
-    romfsUnmount(ROMFS_DEV);
-    log_msg("  romfs: %d copied, %d failed\n", done, failed);
-    return failed ? MAKERESULT(Module_Libnx, LibnxError_IoError) : 0;
+
+    s64 free_space = 0;
+    fsFsGetFreeSpace(sd(), "/", &free_space);
+    log_msg("  romfs: %.2f GB to copy, %.2f GB free on the SD card\n", total / 1e9, free_space / 1e9);
+    if ((u64)free_space < (u64)total + ROMFS_SPARE) {
+        log_msg("  romfs: not enough free space (it needs %.2f GB)\n", ((u64)total + ROMFS_SPARE) / 1e9);
+        fsStorageClose(&st);
+        return MAKERESULT(Module_Libnx, LibnxError_IoError);
+    }
+
+    const char *tmp = KAIHEN_DIR "/romfs.bin.tmp";
+    fsFsDeleteFile(sd(), tmp);
+    FsFile f;
+    rc = fsFsCreateFile(sd(), tmp, 0, 0);
+    if (R_SUCCEEDED(rc)) rc = fsFsOpenFile(sd(), tmp, FsOpenMode_Write | FsOpenMode_Append, &f);
+    if (R_FAILED(rc)) {
+        log_msg("  romfs: create " RC_FMT "\n", RC_ARGS(rc));
+        fsStorageClose(&st);
+        return rc;
+    }
+    u8 *buf = malloc(ROMFS_CHUNK);
+    if (!buf) rc = MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
+    const u64 start = armGetSystemTick();
+    s64 next_report = 256ll * 1024 * 1024;
+    for (s64 off = 0; R_SUCCEEDED(rc) && off < total;) {
+        const u64 n = (u64)(total - off) < ROMFS_CHUNK ? (u64)(total - off) : ROMFS_CHUNK;
+        rc = fsStorageRead(&st, off, buf, n);
+        if (R_FAILED(rc)) { log_msg("  romfs: read at %lld " RC_FMT "\n", (long long)off, RC_ARGS(rc)); break; }
+        rc = fsFileWrite(&f, off, buf, n, FsWriteOption_None);
+        if (R_FAILED(rc)) {
+            log_msg("  romfs: write at %lld " RC_FMT "%s\n", (long long)off, RC_ARGS(rc),
+                    off >= 0xFFFFFFFFll - ROMFS_CHUNK ? " (a FAT32 SD card cannot hold a 4 GB+ file: use exFAT)" : "");
+            break;
+        }
+        off += (s64)n;
+        if (off >= next_report || off == total) {
+            const double secs = armTicksToNs(armGetSystemTick() - start) / 1e9;
+            log_msg("  romfs: %5.1f%%  (%.2f / %.2f GB, %.0f MB/s)\n", 100.0 * off / total, off / 1e9, total / 1e9,
+                    secs > 0 ? off / 1e6 / secs : 0.0);
+            next_report += 256ll * 1024 * 1024;
+        }
+    }
+    free(buf);
+    if (R_SUCCEEDED(rc)) rc = fsFileFlush(&f);
+    fsFileClose(&f);
+    fsStorageClose(&st);
+    if (R_FAILED(rc)) { fsFsDeleteFile(sd(), tmp); return rc; }
+    rc = sd_commit(KAIHEN_DIR "/romfs.bin");
+    log_msg(R_SUCCEEDED(rc) ? "  romfs.bin written\n" : "  romfs.bin rename failed\n");
+    return rc;
 }
 
 Result mod_build(const SmoKeys *keys, const SmoContent *c) {
-    mkdir("sdmc:/SMO-Downgrader", 0777);
-    mkdir(OUT_DIR, 0777);
-    mkdir(OUT_DIR "/romfs", 0777);
+    sd_mkdirs(KAIHEN_DIR);
+    log_msg("Installing SMO 1.0.0 for kaiHEN in sdmc:" KAIHEN_DIR "\n");
 
     log_msg("Building exefs.nsp...\n");
     Result rc = build_exefs(keys, c);
     if (R_FAILED(rc)) return rc;
 
-    log_msg("Copying 1.0.0 data (%d files)...\n", SMO_CHANGED_FILE_COUNT);
-    rc = copy_romfs(c);
+    log_msg("Copying the 1.0.0 RomFS to romfs.bin (a few minutes)...\n");
+    rc = build_romfs(c);
     if (R_FAILED(rc)) return rc;
 
-    FILE *m = fopen(OUT_DIR "/mod.meta", "wb");
-    if (m) { fputs("SMO-Downgrader NS2", m); fclose(m); } // no trailing newline
-    log_msg("Done: " OUT_DIR "\n");
+    rc = sd_write_new(KAIHEN_DIR "/romfs.replace", NULL, 0);
+    log_msg(R_SUCCEEDED(rc) ? "  romfs.replace written\n" : "  romfs.replace failed\n");
+    if (R_FAILED(rc)) return rc;
+    fsFsCommit(sd());
+    log_msg("Done: sdmc:" KAIHEN_DIR "\n");
     return 0;
 }
