@@ -110,6 +110,9 @@ void nca_exefs_close(NcaExefs *x);
 
 // modbuild.c: install 1.0.0 for kaiHEN (exefs.nsp + romfs.bin + romfs.replace in sdmc:/kaihen/contents/<id>/).
 Result mod_build(const SmoKeys *keys, const SmoContent *c);
+// exefs.nsp's main is 1.0.0 with an adaptive nninitStartup (nso_patch.c): the full 1.0.0 memory and video capture
+// where it fits (kaiHEN's compat-ips build with its memory patch), the memfix memory without video capture elsewhere.
+// So it boots on any kaiHEN.
 // While romfs.bin is being copied: bytes done, total, and the average speed. False when no copy is running.
 bool build_progress(s64 *done, s64 *total, double *mb_per_s);
 

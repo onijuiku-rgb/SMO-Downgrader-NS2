@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: MIT
-// Bake the downgrader's memory patch into SMO 1.0.0's main NSO and rebuild it
-// uncompressed, exactly as make_memfix_main.py does (that output boots on HW).
-// Patch: 0x536F44 mov w0,#0xC8000000 -> #0xC3000000; 0x536F68 skip the 96 MiB alloc.
+// SMO 1.0.0's main with an ADAPTIVE nninitStartup, rebuilt uncompressed (fresh segment hashes).
+// 1.0.0's nninitStartup asks for a 3200 MiB heap and never checks the result; on Switch 2 that fits only with kaiHEN's
+// compat-ips build and its nnCompatThin memory patch, and otherwise the game aborts later. The replacement, placed in
+// the free space after .text (0xbf1838..0xbf2000; the loader maps it, as make_hook_main.py's veneer proved), tries the
+// full heap first: when it fits, everything is stock 1.0.0 (the 96 MiB gameplay-recording buffer included, so video
+// capture works); when it does not, it takes the memfix heap (3120 MiB) and skips the recording buffer, exactly what
+// make_memfix_main.py's patch does. One main for any kaiHEN.
 #include "common.h"
 #include <switch/crypto/sha256.h>
 #include <stdlib.h>
@@ -33,9 +37,22 @@ static s64 lz4_decompress(const u8 *src, size_t srclen, u8 *dst, size_t dstlen) 
     return (s64)o;
 }
 
-static const struct { u32 mem_off, orig, patched; } kPatches[] = {
-    {0x536F44, 0x52B90000, 0x52B86000}, // mov w0,#0xC8000000 -> #0xC3000000
-    {0x536F68, 0x910023E0, 0x14000006}, // add x0,sp,#8 -> b +0x18 (skip 96 MiB alloc)
+#define NNINIT_STARTUP   0x536F34u   // 1.0.0 nninitStartup: sub sp,sp,#0x30
+#define NNINIT_ORIG      0xD100C3FFu
+#define CAVE             0xBF1840u   // after .text (which ends at 0xBF1838), before .rodata (0xBF2000)
+
+// The adaptive nninitStartup at CAVE (devkitA64 as/ld, -Ttext=0xbf1840; calls: SetMemoryHeapSize PLT 0xbef528,
+// AllocateMemoryBlock PLT 0xbef538, nn::init::InitializeAllocator 0x724ae4, EnableGamePlayRecording PLT 0xbef548):
+//   sub sp,#0x30; str x19; stp x29,x30; add x29
+//   w0 = SetMemoryHeapSize(0xC8000000); [sp] = w0; if (w0) SetMemoryHeapSize(0xC3000000)
+//   AllocateMemoryBlock(&blk, 0x2400000); InitializeAllocator(blk, 0x2400000)
+//   if ([sp] == 0) { AllocateMemoryBlock(&rec, 0x6000000); EnableGamePlayRecording(rec, 0x6000000) }
+//   restore; ret
+static const u32 kCave[] = {
+    0xD100C3FF, 0xF9000BF3, 0xA9027BFD, 0x910083FD, 0x52B90000, 0x97FFF735, 0xB90003E0, 0x34000060,
+    0x52B86000, 0x97FFF731, 0x52A04813, 0xD10023A0, 0xAA1303E1, 0x97FFF731, 0xF85F83A0, 0xAA1303E1,
+    0x97ECCC99, 0xB94003E8, 0x350000E8, 0x910023E0, 0x52A0C001, 0x97FFF729, 0xF94007E0, 0x52A0C001,
+    0x97FFF72A, 0xA9427BFD, 0xF9400BF3, 0x9100C3FF, 0xD65F03C0,
 };
 
 Result nso_build_patched_main(const u8 *in, size_t in_len, u8 **out, size_t *out_len) {
@@ -58,11 +75,20 @@ Result nso_build_patched_main(const u8 *in, size_t in_len, u8 **out, size_t *out
             memcpy(seg[s], in + foff, seg_size[s]);
         }
     }
-    // Patch .text (segment 0).
-    for (unsigned p = 0; p < sizeof kPatches / sizeof *kPatches; p++) {
-        u32 at = kPatches[p].mem_off - seg_moff[0];
-        if (at + 4 > seg_size[0] || rd32(seg[0] + at) != kPatches[p].orig) { rc = MAKERESULT(Module_Libnx, LibnxError_BadInput); goto done; }
-        wr32(seg[0] + at, kPatches[p].patched);
+    // .text (segment 0): grow it over the gap to hold the adaptive nninitStartup, then jump there from the original.
+    {
+        const u32 text_end = seg_moff[0] + seg_size[0];
+        const u32 cave_end = CAVE + (u32)sizeof kCave;
+        const u32 at = NNINIT_STARTUP - seg_moff[0];
+        if (seg_moff[0] != 0 || text_end > CAVE || cave_end > seg_moff[1] || at + 4 > seg_size[0] ||
+            rd32(seg[0] + at) != NNINIT_ORIG) { rc = MAKERESULT(Module_Libnx, LibnxError_BadInput); goto done; }
+        u8 *grown = realloc(seg[0], cave_end);
+        if (!grown) { rc = MAKERESULT(Module_Libnx, LibnxError_OutOfMemory); goto done; }
+        seg[0] = grown;
+        memset(seg[0] + text_end, 0, CAVE - text_end);
+        for (unsigned i = 0; i < sizeof kCave / sizeof *kCave; i++) wr32(seg[0] + CAVE + i * 4, kCave[i]);
+        seg_size[0] = cave_end;
+        wr32(seg[0] + at, 0x14000000u | (((CAVE - NNINIT_STARTUP) >> 2) & 0x3FFFFFFu));  // b CAVE
     }
     // Module name (right after the 0x100 header, kept where it is).
     u32 name_off = rd32(in + 0x1C), name_size = rd32(in + 0x2C);

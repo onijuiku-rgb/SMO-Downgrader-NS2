@@ -1,19 +1,22 @@
 // SPDX-License-Identifier: MIT
 // Install SMO 1.0.0 for kaiHEN from the user's own cart, straight into the game's kaiHEN folder:
 //   sdmc:/kaihen/contents/0100000000010000/
-//     exefs.nsp      1.0.0's code, as on the cart: main, main.npdm, rtld, sdk, subsdk0 (it replaces the installed
+//     exefs.nsp      1.0.0's code from the cart (main with the adaptive memory setup), main.npdm, rtld, sdk, subsdk0 (it replaces the installed
 //                    version's ExeFS whole; kaiHEN keeps the game's own signed main.npdm for the process whatever the
 //                    package holds, so 1.0.0's own goes in it)
 //     romfs.bin      1.0.0's whole RomFS (about 5.5 GB), copied as it is from the cart's base program
 //     romfs.replace  empty: romfs.bin is the WHOLE RomFS, not a layer over the installed version's
-// Mods' loose exefs/ and romfs/ folders there still apply on top. 1.0.0's stock memory needs kaiHEN with
-// compat-module IPS support and the nnCompatThin memory IPS (kaiHEN's compat-ips build), as the randomizer ships.
+// Mods' loose exefs/ and romfs/ folders there still apply on top. main's nninitStartup picks the memory at boot:
+// 1.0.0's own (video capture works) with kaiHEN's compat-ips build and its nnCompatThin memory IPS, as the randomizer
+// ships them, else the memfix memory (no video capture). So it boots on any kaiHEN.
 #include "common.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #define KAIHEN_DIR "/kaihen/contents/0100000000010000"
+// nso_patch.c: 1.0.0's main with the adaptive nninitStartup, rebuilt uncompressed
+Result nso_build_patched_main(const u8 *in, size_t in_len, u8 **out, size_t *out_len);
 #define ROMFS_CHUNK 0x1000000                // 16 MiB per read/write (RING of them in flight)
 #define ROMFS_SPARE (64ull * 1024 * 1024)    // free space kept beyond romfs.bin
 
@@ -179,6 +182,16 @@ static Result build_exefs(const SmoKeys *keys, const SmoContent *c) {
         goto done;
     }
     log_msg("  main is SMO 1.0.0 (3CA12DFA...)\n");
+    {  // the adaptive nninitStartup: full 1.0.0 memory where it fits, the memfix memory elsewhere (any kaiHEN)
+        u8 *patched = NULL;
+        size_t plen = 0;
+        rc = nso_build_patched_main(data[0], (size_t)size[0], &patched, &plen);
+        if (R_FAILED(rc)) { log_msg("  exefs: adaptive memory setup " RC_FMT "\n", RC_ARGS(rc)); goto done; }
+        free(data[0]);
+        data[0] = patched;
+        size[0] = (s64)plen;
+        log_msg("  main: adaptive memory (stock with kaiHEN compat-ips, memfix on any other kaiHEN)\n");
+    }
 
     ExeFile files[N];
     for (int i = 0; i < N; i++) files[i] = (ExeFile){names[i], data[i], (u64)size[i]};

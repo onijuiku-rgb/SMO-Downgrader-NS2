@@ -142,6 +142,10 @@ static void draw_ui() {
         ImGui::Dummy(ImVec2(0, 8));
         ImGui::TextDisabled("Writes exefs.nsp, romfs.bin (about 5.5 GB) and romfs.replace to");
         ImGui::TextDisabled("   sdmc:/kaihen/contents/0100000000010000/   (needs an exFAT SD card)");
+        ImGui::Dummy(ImVec2(0, 10));
+        ImGui::TextDisabled("Works with any kaiHEN. With kaiHEN's compat-ips build and its memory patch (they come with the");
+        ImGui::TextDisabled("randomizer) 1.0.0 gets its full memory and video capture; with any other, the game picks a");
+        ImGui::TextDisabled("smaller memory setup at boot and video capture is off.");
         break;
     }
     case ST_BUILDING:
@@ -185,7 +189,7 @@ static void draw_ui() {
 
     ImGui::SetCursorPosY(io.DisplaySize.y - 48);
     ImGui::Separator();
-    ImGui::TextDisabled(s_state == ST_BUILDING ? "Please wait..." : "A: select      +: exit");
+    ImGui::TextDisabled(s_state == ST_BUILDING ? "Please wait..." : s_state == ST_READY ? "A: install      +: exit" : "+: exit");
     ImGui::End();
 }
 
