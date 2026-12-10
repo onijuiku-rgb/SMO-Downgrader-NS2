@@ -60,6 +60,9 @@ void fs_hen_close(void);
 // batch-read path (app session, then kaiHEN). Hand it to romfsMountFromStorage.
 Result fs_open_rom_storage(const char *nca_path, FsStorage *out);
 
+// The cart's base code filesystem (main, main.npdm, rtld, sdk, subsdk0) through kaiHEN's loader root: no keys.
+Result fs_open_base_code_fs(u64 program_id, FsFileSystem *out);
+
 // Open an NCA's ExeFS (Code section) by path as a raw batch-read storage (a PFS0): decrypted by the system, no keys.
 Result fs_open_code_storage(const char *nca_path, FsStorage *out);
 

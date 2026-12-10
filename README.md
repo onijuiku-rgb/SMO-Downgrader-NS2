@@ -3,8 +3,7 @@
 A Switch 2 homebrew app (kaiHEN) that installs **Super Mario Odyssey 1.0.0** for kaiHEN **from your own cartridge, on
 the console**: no PC required.
 
-It reads the 1.0.0 program straight from the base NCA on your cart (decrypting its ExeFS with your own console keys)
-and writes the three files kaiHEN runs a downgrade from into `sdmc:/kaihen/contents/0100000000010000/`:
+It reads the 1.0.0 program straight from your cart through the console itself (no keys needed) and writes the three files kaiHEN runs a downgrade from into `sdmc:/kaihen/contents/0100000000010000/`:
 
 - `exefs.nsp`: 1.0.0's code as on the cart (`main`, `main.npdm`, `rtld`, `sdk`, `subsdk0`). It replaces the installed
   version's ExeFS whole. kaiHEN gives the process the game's own signed `main.npdm` whatever the package holds.
@@ -14,7 +13,7 @@ and writes the three files kaiHEN runs a downgrade from into `sdmc:/kaihen/conte
 Loose mod files there (`exefs/`, `romfs/`, as the randomizer ships) still apply on top.
 
 > **No Nintendo game files are distributed in this repository or in the app.** Every byte of game code and data it
-> writes is read from *your* cartridge, on *your* console, with *your* keys. Use it only with a Super Mario Odyssey
+> writes is read from *your* cartridge, on *your* console. Use it only with a Super Mario Odyssey
 > cartridge you own.
 
 ## Requirements
@@ -24,15 +23,15 @@ Loose mod files there (`exefs/`, `romfs/`, as the randomizer ships) still apply 
   stock memory; without them it aborts at boot.
 - Your own **Super Mario Odyssey** cartridge (it carries 1.0.0 plus the 1.3.0 update). If the Switch 2 update
   (1.4.x) is installed, remove it first (for example with VersionForge), so the game runs as the Switch 1 game.
-- Your console's **`prod.keys`** at `sdmc:/switch/prod.keys`.
 - An **exFAT** SD card with about 6 GB free (`romfs.bin` is one 5.5 GB file).
 
 ## Usage
 
-1. Put `prod.keys` at `sdmc:/switch/prod.keys`.
-2. Launch `smo-downgrader-ns2.nro` from hbmenu with the cart inserted.
-3. Press **A** on *Install 1.0.0* and wait a few minutes (the log shows the progress).
-4. Start Super Mario Odyssey with the cart in: it boots 1.0.0.
+1. Launch `smo-downgrader-ns2.nro` from hbmenu with the cart inserted (and Super Mario Odyssey not running).
+2. Press **A** on *Install 1.0.0* and wait while `romfs.bin` copies: about 10 minutes on a SanDisk Ultra, as fast as
+   your SD card writes (the progress bar shows the speed and the time left). Running it again later takes seconds:
+   a `romfs.bin` that already matches the cart is kept.
+3. Start Super Mario Odyssey with the cart in: it boots 1.0.0.
 
 To go back to 1.3.0, delete `exefs.nsp`, `romfs.bin` and `romfs.replace` from that folder.
 
@@ -50,9 +49,11 @@ Produces `smo-downgrader-ns2.nro`. Only `data/mariofont.bin` is built into it (n
 ## How it works
 
 - Resolves the cart's base Program NCA via NS + NCM (gamecard storage).
-- Reads the raw NCA with `ncmContentStorageReadContentIdFile` and decrypts its ExeFS in-app (AES-XTS header, AES-ECB
-  key area, AES-CTR sections) using your `prod.keys`, checks that `main` is 1.0.0 (build id 3CA12DFA...), and packs the
-  five files into `exefs.nsp`.
+- Reads the cart's base ExeFS through kaiHEN's loader session (fsp-ldr `OpenCodeFileSystem` for the GameCard, the
+  route kaidump uses): while the game is not running that is the base program, 1.0.0, decrypted by the system. It
+  checks that `main` is 1.0.0 (build id 3CA12DFA...) and packs the five files into `exefs.nsp`.
+- Fallbacks, only if that is refused: the base NCA's Code section through fsp-srv, then your own `prod.keys`
+  (`sdmc:/switch/prod.keys`), decrypting the raw NCA in-app (AES-XTS header, AES-ECB key area, AES-CTR sections).
 - Opens the base NCA's RomFS through the system (by path, batch read) and streams it to `romfs.bin`.
 - Writes each file as `.tmp` and renames it when complete, so a stopped install never leaves a half file in place.
 

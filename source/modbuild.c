@@ -95,7 +95,30 @@ static u8 *build_pfs0(const ExeFile *files, int n, u64 *out_len) {
 static const char *const kExeNames[] = {"main", "main.npdm", "rtld", "sdk", "subsdk0"};
 enum { N_EXE = sizeof kExeNames / sizeof kExeNames[0] };
 
-// Without keys: the base NCA's Code section through the system (batch read), parsed as the PFS0 it is.
+// Without keys, 1: the loader's code filesystem for the cart (what kaidump reads).
+static Result read_exefs_loader(void *data[N_EXE], s64 size[N_EXE]) {
+    FsFileSystem fs;
+    Result rc = fs_open_base_code_fs(SMO_PROGRAM_ID, &fs);
+    if (R_FAILED(rc)) return rc;
+    for (int i = 0; i < N_EXE && R_SUCCEEDED(rc); i++) {
+        char path[32];
+        snprintf(path, sizeof path, "/%s", kExeNames[i]);
+        FsFile f;
+        rc = fsFsOpenFile(&fs, path, FsOpenMode_Read, &f);
+        if (R_FAILED(rc)) break;
+        rc = fsFileGetSize(&f, &size[i]);
+        if (R_SUCCEEDED(rc) && !(data[i] = malloc(size[i] ? (size_t)size[i] : 1)))
+            rc = MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
+        u64 got = 0;
+        if (R_SUCCEEDED(rc)) rc = fsFileRead(&f, 0, data[i], (u64)size[i], FsReadOption_None, &got);
+        if (R_SUCCEEDED(rc) && got != (u64)size[i]) rc = MAKERESULT(Module_Libnx, LibnxError_IoError);
+        fsFileClose(&f);
+    }
+    fsFsClose(&fs);
+    return rc;
+}
+
+// Without keys, 2: the base NCA's Code section through fsp-srv (batch read), parsed as the PFS0 it is.
 static Result read_exefs_keyless(const SmoContent *c, void *data[N_EXE], s64 size[N_EXE]) {
     FsStorage st;
     Result rc = fs_open_code_storage(c->base_path, &st);
@@ -127,7 +150,11 @@ static Result build_exefs(const SmoKeys *keys, const SmoContent *c) {
     void *data[N] = {0};
     s64 size[N] = {0};
     log_msg("  trying to read the code without keys...\n");
-    Result rc = read_exefs_keyless(c, data, size);
+    Result rc = read_exefs_loader(data, size);
+    if (R_FAILED(rc)) {
+        for (int i = 0; i < N; i++) { free(data[i]); data[i] = NULL; }
+        rc = read_exefs_keyless(c, data, size);
+    }
     if (R_SUCCEEDED(rc)) {
         log_msg("  OK: code read without keys (prod.keys not needed)\n");
     } else {

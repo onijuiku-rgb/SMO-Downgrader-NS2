@@ -9,8 +9,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-static Service g_hen_fs;
-static bool g_have_hen_fs;
+static Service g_hen_fs, g_ldr;
+static bool g_have_hen_fs, g_have_ldr;
 
 void fs_hen_open(void) {
     Service ro, hen;
@@ -19,12 +19,33 @@ void fs_hen_open(void) {
     if (R_FAILED(rc)) { log_msg("kaiHEN session: " RC_FMT " (HEN methods skipped)\n", RC_ARGS(rc)); return; }
     Handle h = INVALID_HANDLE;
     if (R_SUCCEEDED(henGetFilesystemRoot(&hen, &h))) { serviceCreate(&g_hen_fs, h); g_have_hen_fs = true; }
+    h = INVALID_HANDLE;
+    if (R_SUCCEEDED(henGetLoaderRoot(&hen, &h))) { serviceCreate(&g_ldr, h); g_have_ldr = true; }
     serviceClose(&hen);
-    log_msg("kaiHEN fs root: %s\n", g_have_hen_fs ? "OK" : "no");
+    log_msg("kaiHEN fs root: %s, loader root: %s\n", g_have_hen_fs ? "OK" : "no", g_have_ldr ? "OK" : "no");
 }
 
 void fs_hen_close(void) {
     if (g_have_hen_fs) { serviceClose(&g_hen_fs); g_have_hen_fs = false; }
+    if (g_have_ldr) { serviceClose(&g_ldr); g_have_ldr = false; }
+}
+
+// fsp-ldr OpenCodeFileSystem (0) on kaiHEN's loader root (Switch 2 layout, as kaidump and smo-update-dump use it): the
+// code filesystem the loader would boot, decrypted by the system. For the application id on the GameCard, while the
+// game is not running, that is the cart's BASE program: 1.0.0. No keys involved.
+Result fs_open_base_code_fs(u64 program_id, FsFileSystem *out) {
+    if (!g_have_ldr) return MAKERESULT(Module_Libnx, LibnxError_NotInitialized);
+    static const u8 attrs[] = {0, 1, 0xF};
+    Result rc = 0;
+    for (unsigned i = 0; i < sizeof attrs; i++) {
+        const struct { u8 attr; u8 storage_id; u8 pad[6]; u64 program_id; } in = {attrs[i], NcmStorageId_GameCard, {0}, program_id};
+        static u8 code_info[0x1a4];
+        rc = serviceDispatchIn(&g_ldr, 0, in, .buffer_attrs = {SfBufferAttr_HipcMapAlias | SfBufferAttr_Out},
+                               .buffers = {{code_info, sizeof code_info}}, .out_num_objects = 1, .out_objects = &out->s);
+        log_msg("  code (loader) GameCard attr=0x%x -> %s " RC_FMT "\n", attrs[i], R_SUCCEEDED(rc) ? "OK" : "fail", RC_ARGS(rc));
+        if (R_SUCCEEDED(rc)) return 0;
+    }
+    return rc;
 }
 
 static const u8 g_attrs[] = {0, 1, 0xF};
